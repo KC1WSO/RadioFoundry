@@ -1,0 +1,15 @@
+codebookd.o: match
+codec2_lean.o: match
+interp.o: match
+kiss_fft.o: match
+kiss_fftr.o: match
+lpc.o: match
+lsp.o: match
+pack.o: match
+phase.o: match
+postfilter.o: match
+quantise.o: match
+rx89_tables.o: match
+sine.o: match
+wave.o: match
+14/14 matching objects

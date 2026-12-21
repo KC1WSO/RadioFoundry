@@ -1,0 +1,629 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 The RadioFoundry Authors
+## Firmware build, one tree for every radio:
+##
+##   make BOARD=<radio>         -> build/<radio>/rfoundry_<radio>.{elf,bin,map}, plus rfoundry_<radio>_codec.bin when the
+##                                 radio's stock firmware is in codecs/ (codecs/README.md)
+##   make BOARD=<radio> size    -> section sizes and the space left before the codec
+##   make test                  -> host tests (no BOARD needed)
+##   make                       -> lists the boards
+##
+## Each board says its platform, image address and source directories in boards/<board>/board.mk, and how it
+## differs from its platform's defaults (platform/<platform>/platform.mk, config.mk, common.ld, FreeRTOSConfig.h).
+## Every *.c in the listed directories is built, so adding a file needs no Makefile change.
+
+# The flashing tools' view of the board registry (tools/boards.py), regenerated when one of its sources changes. Every
+# build and the host tests depend on it, so a board.toml edit reaches rfoundry without a separate step. Without a
+# Python 3.11 (tools/rfoundry_python.sh) it stays as it is, with a note; tools/boards.py check fails on a stale copy
+REGISTRY_JSON := tools/rfoundry/rfoundry/registry.json
+REGISTRY_SRC := $(wildcard boards/*/board.toml boards/*/board.mk boards/*/config.mk boards/*/*.ld boards/*/*.c \
+	boards/*/pins.h platform/*/platform.toml platform/*/platform.mk platform/*/config.mk) tools/boards.py
+RFOUNDRY_PYTHON = $(shell tools/rfoundry_python.sh 2>/dev/null)
+$(REGISTRY_JSON): $(REGISTRY_SRC)
+	@py="$(RFOUNDRY_PYTHON)"; if [ -n "$$py" ]; then "$$py" tools/boards.py json --for rfoundry --out $@ && touch $@; \
+	else echo "note: $@ is older than the board registry; no Python 3.11 to regenerate it (tools/rfoundry_python.sh)"; fi
+registry: $(REGISTRY_JSON)
+.PHONY: registry
+# the rule above is the first in the file: plain make still means all
+.DEFAULT_GOAL := all
+
+# The standalone /ws demo page carries a copy of the radio page's screen and audio decoders; this brings the copy up
+# to date (site/tests/wsdemo.test.mjs fails until it is)
+ws-demo:
+	python3 -I tools/sync_ws_demo.py
+.PHONY: ws-demo
+
+# RT-4D RX/TX baseline gate (offline; no serial, no flash, no TX): host golden vectors + check-run + key core tests +
+# AES host tests + offline emulator-AES mock contract/tool selftests. After a build: make rt4d-gate
+# RT4D_IMAGE=build/rt4d/rfoundry_rt4d.bin [RT4D_EXPECT_SHA256=<hex>]. Never weakens the two-radio FM gate.
+RT4D_IMAGE ?=
+RT4D_EXPECT_SHA256 ?=
+rt4d-gate: $(REGISTRY_JSON)
+	python3 tools/rt4d_gate.py $(if $(RT4D_IMAGE),--image "$(RT4D_IMAGE)") $(if $(RT4D_EXPECT_SHA256),--expect-sha256 "$(RT4D_EXPECT_SHA256)")
+.PHONY: rt4d-gate
+
+# RT-4D AES host + offline emulator/mock gate (offline; no serial/flash/RF): runs the host AES tests plus
+# tools/rt4d_aes_emulator_test.py. If bekensim is absent it reports that clearly and runs the software HF6853 mock
+# clear-vs-AES contract fallback; real BekenEmulator runs remain separately blocked on a supplied binary.
+rt4d-aes-gate:
+	python3 tools/rt4d_aes_emulator_test.py
+.PHONY: rt4d-aes-gate
+
+# No default radio: an image for the wrong one is easy to miss. Without BOARD, only the host tests run; anything else
+# lists the boards
+ifeq ($(BOARD),)
+test: $(REGISTRY_JSON)
+	$(MAKE) -C tests/host
+.PHONY: test
+ifneq ($(filter-out test registry ws-demo rt4d-gate rt4d-aes-gate,$(or $(MAKECMDGOALS),all)),)
+$(error say which radio: make BOARD=<board>, one of: $(sort $(patsubst boards/%/board.mk,%,$(wildcard boards/*/board.mk))))
+endif
+else
+include boards/$(BOARD)/board.mk
+# A release variant (config/variants/<name>.mk): a preset that turns features off. Read before the board's defaults,
+# so it wins over them and the command line wins over it. Empty: the full default build (docs/build-config.md)
+VARIANT ?=
+ifneq ($(VARIANT),)
+ifeq ($(wildcard config/variants/$(VARIANT).mk),)
+$(error unknown VARIANT=$(VARIANT): the variants are $(basename $(notdir $(wildcard config/variants/*.mk))))
+endif
+include config/variants/$(VARIANT).mk
+endif
+-include boards/$(BOARD)/config.mk
+# The platform's defaults, after the board's: ?= keeps the first value, so the board's wins
+-include platform/$(PLATFORM)/config.mk
+# What the board or platform lists as unsupported or not written is off by default: the list is enough, no
+# CONFIG_X ?= n beside it (docs/build-config.md). A command-line CONFIG_X=y still builds it
+$(foreach f,$(sort $(BOARD_UNSUPPORTED) $(BOARD_NOT_WRITTEN)),$(eval CONFIG_$(f) ?= n))
+include config/features.mk
+include platform/third_party.mk
+include platform/$(PLATFORM)/platform.mk
+$(TP_CHECK)
+
+# Hardware build options: hardware versions one image can't serve (a radio sold with UHF and VHF boards). board.mk names
+# them in BUILD_OPTIONS and lists each one's values in <NAME>_VALUES, the default first; board.toml [[build_options]]
+# only adds the words people read (tools/boards.py check holds the two to the same values). Each value reaches C as
+# RFOUNDRY_<NAME>_<VALUE> = 0 or 1 (RFOUNDRY_BAND_VHF). A non-default value names the build directory and the image
+# (build/md380-vhf/rfoundry_md380-vhf.bin), the names tools/release.py and rfoundry look for
+upper = $(shell echo '$1' | tr a-z- A-Z_)
+$(foreach o,$(BUILD_OPTIONS),$(eval $(o) ?= $(firstword $($(o)_VALUES))))
+$(foreach o,$(BUILD_OPTIONS),$(if $(filter $($(o)),$($(o)_VALUES)),,$(error $(o)=$($(o)) is not a $(BOARD) build: \
+	the values are $($(o)_VALUES))))
+OPTION_SUFFIX := $(subst $() ,,$(foreach o,$(BUILD_OPTIONS),$(if $(filter-out $(firstword $($(o)_VALUES)),$($(o))),-$($(o)))))
+OPTION_DEFS := $(foreach o,$(BUILD_OPTIONS),$(foreach x,$($(o)_VALUES),-DRFOUNDRY_$(call upper,$(o)_$(x))=$(if $(filter $(x),$($(o))),1,0)))
+MCU_DEFS += $(OPTION_DEFS)
+# Hardware options (hal/hal_hwopt.h): a board that has some says BOARD_HWOPTS := y in its board.mk. The others build
+# none of the code that lists, asks for and stores them
+MCU_DEFS += -DRFOUNDRY_HWOPTS=$(if $(filter y,$(BOARD_HWOPTS)),1,0)
+# Hardware traits few boards share (hal/hal_traits.h): a board that has one says BOARD_<TRAIT> := y in its board.mk
+# (BOARD_NO_PCM in its config.mk). The others build none of the code for it
+BOARD_TRAITS := PACKET_MODEM NO_PCM P25_VOICE_LEND SLOPE_TAP VOLUME_B TEMP HELD_STAR_QUICK
+MCU_DEFS += $(foreach t,$(BOARD_TRAITS),-DRFOUNDRY_$(t)=$(if $(filter y,$(BOARD_$(t))),1,0))
+# APRS receive from the shared PCM stream: a board whose audio tap gives FM receive audio (hal_audio_tap.h
+# AUDIO_TAP_FM_RX) says BOARD_APRS_TAP := y in its board.mk. The others receive through board.afsk and build no stream
+# for APRS (its buffers cost about 6.5 KB of RAM)
+MCU_DEFS += -DRFOUNDRY_APRS_TAP=$(if $(filter y,$(BOARD_APRS_TAP)),1,0)
+# The sixth character of the APRS tocall (APRDF?, docs/spec/aprs.md 4.2): board.toml aprs_tocall, one per radio
+# (tools/boards.py check validates the file; this only reads the value, and refuses a build without a valid one)
+APRS_TOCALL_ID := $(shell sed -n "s/^aprs_tocall[ 	]*=[ 	]*[\"']\([^\"']*\)[\"'].*/\1/p" boards/$(BOARD)/board.toml 2>/dev/null)
+ifeq ($(filter $(APRS_TOCALL_ID),1 2 3 4 5 6 7 8 9 A B C D E F G H I J K L M N O P Q R S T U V W X Y Z),)
+$(error boards/$(BOARD)/board.toml: aprs_tocall "$(APRS_TOCALL_ID)" is not one character 1-9 or A-Z (docs/dev/board-registry.md))
+endif
+MCU_DEFS += -DAPRS_TOCALL_ID='"$(APRS_TOCALL_ID)"'
+# The fastest APRS receive audio the board gives (board.afsk rx_rate_hz; the audio mux's copy is 8 kHz): sizes the
+# demodulator's bit of input (core/aprs/afsk.h). A board with a faster receive path sets it in its board.mk
+AFSK_RATE_MAX ?= 9600
+MCU_DEFS += -DAFSK_RATE_MAX=$(AFSK_RATE_MAX)u
+
+BUILD := build/$(BOARD)$(if $(VARIANT),-$(VARIANT))$(OPTION_SUFFIX)
+TARGET := $(BUILD)/rfoundry_$(BOARD)$(OPTION_SUFFIX)
+
+# The radio core every radio runs. A board that runs none of it (a receiver-only second SoC with its own start-up in
+# its board directory, boards/gd88b) sets CORE_BASE_DIRS empty in its board.mk
+CORE_BASE_DIRS ?= core/app core/radio core/ui core/input core/codeplug core/settings core/storage
+CORE_DIRS := $(CORE_BASE_DIRS)
+ifeq ($(CONFIG_DMR),y)
+CORE_DIRS += core/dmr/call core/dmr/ambe core/dmr/fec
+endif
+# DMR Tier III trunking (the mobile station side): PDUs, system rules, channel plans, the engine
+ifeq ($(CONFIG_DMR_TRUNK),y)
+CORE_DIRS += core/dmr/trunk
+endif
+ifeq ($(CONFIG_HOSTLINK),y)
+CORE_DIRS += core/hostlink
+endif
+ifeq ($(CONFIG_USB),y)
+CORE_DIRS += $(BOARD_USB_DIRS)
+endif
+ifeq ($(CONFIG_HOTSPOT),y)
+CORE_DIRS += core/hotspot
+endif
+ifeq ($(CONFIG_CPS_OPENFW),y)
+CORE_DIRS += core/cps
+endif
+ifeq ($(CONFIG_DEBUGLINK),y)
+CORE_DIRS += core/debuglink
+endif
+ifeq ($(CONFIG_STUB_ENTRY),y)
+CORE_DIRS += core/stubentry
+endif
+ifeq ($(CONFIG_APRS),y)
+CORE_DIRS += core/aprs
+endif
+ifeq ($(CONFIG_AIR),y)
+CORE_DIRS += core/air core/fec
+endif
+ifeq ($(CONFIG_P25),y)
+CORE_DIRS += core/p25
+endif
+ifeq ($(CONFIG_NXDN),y)
+CORE_DIRS += core/nxdn
+endif
+ifeq ($(CONFIG_MBE),y)
+CORE_DIRS += core/mbe
+endif
+ifeq ($(CONFIG_POSITION),y)
+CORE_DIRS += core/position
+endif
+ifeq ($(CONFIG_SATELLITE_TLE),y)
+CORE_DIRS += core/satellite
+endif
+ifeq ($(CONFIG_SNMP),y)
+CORE_DIRS += core/snmp
+endif
+ifeq ($(CONFIG_CRASH_LOG),y)
+CORE_DIRS += core/crash
+endif
+# Core directories only some boards use (BOARD_CORE_DIRS in their board.mk: core/rx2 on a radio with two SoCs)
+CORE_DIRS += $(BOARD_CORE_DIRS)
+ifeq ($(CONFIG_SUPPORT_INFO),y)
+CORE_DIRS += core/support
+endif
+# The storage layer over SPI NAND, for the boards that list it (BOARD_NAND_DIRS in their board.mk)
+ifeq ($(CONFIG_NAND_STORAGE),y)
+BOARD_DIRS += $(BOARD_NAND_DIRS)
+# drivers/flash/nand_store's ID database range, on the boards that build its layer
+ifneq ($(filter drivers/flash/nand_blocks,$(BOARD_NAND_DIRS)),)
+MCU_DEFS += -DNAND_STORE_BLOCKS=1
+endif
+endif
+APP_DIRS := $(CORE_DIRS) $(PLATFORM_DIRS) $(BOARD_DIRS)
+# Sorted: the link order steers LTO's code, and $(wildcard)'s order depends on the make (gotchas 13.10)
+APP_SRC := $(foreach d,$(APP_DIRS),$(sort $(wildcard $(d)/*.c)))
+APP_ASM := $(foreach d,$(APP_DIRS),$(sort $(wildcard $(d)/*.S)))
+# The stub entry without the debug link: its listener uses the debug link's framing (dl_frame.c, no RTOS or board)
+ifeq ($(CONFIG_STUB_ENTRY)$(CONFIG_DEBUGLINK),yn)
+APP_SRC += core/debuglink/dl_frame.c
+endif
+# Accept invalid CRC's repeat check, shared by the DMR call, Tier III and P25 trunking: core/fec is globbed with the air
+# interface only
+ifeq ($(CONFIG_DMR)$(CONFIG_AIR),yn)
+APP_SRC += core/fec/rx_seen.c
+endif
+# The 2400 bit/s MBE codec (core/mbe is globbed with the MBE core) only with its own switch; its frame's Golay code
+# from core/fec, which is globbed with the air interface only
+ifneq ($(CONFIG_MBE2400),y)
+APP_SRC := $(filter-out core/mbe/mbe2400%.c,$(APP_SRC))
+else ifneq ($(CONFIG_AIR),y)
+APP_SRC += core/fec/golay.c
+endif
+# The fast codeplug protocol (core/cps is globbed with CPS_OPENFW): only with its own switch
+ifneq ($(CONFIG_CPS_FAST),y)
+APP_SRC := $(filter-out core/cps/cps_fast.c core/cps/cps_lz4.c,$(APP_SRC))
+# Its LZ4 encoder also packs the debug link's screenshots
+ifeq ($(CONFIG_DEBUGLINK),y)
+APP_SRC += core/cps/cps_lz4.c
+endif
+endif
+# The task table behind the debug link's tasks view (core/app is always globbed): only with its switch, which also
+# turns on the kernel's trace hooks in the platforms' FreeRTOSConfig.h
+ifneq ($(CONFIG_TASK_STACKS),y)
+APP_SRC := $(filter-out core/app/task_stack.c,$(APP_SRC))
+endif
+# The idle task's watchdog feed (core/app is always globbed): only with its switch, which also turns on the idle hook in
+# the platforms' FreeRTOSConfig.h
+ifneq ($(CONFIG_WATCHDOG),y)
+APP_SRC := $(filter-out core/app/watchdog.c,$(APP_SRC))
+endif
+# Radio mode profile selector (core/mode/mode_profile.c): Auto / Radio 1 baseline / Radio 2 FM + extended modes.
+APP_SRC += core/mode/mode_profile.c
+# Media and framing services. Boards supply a half-duplex owner, a qualified
+# air profile, and the encoder dependency before selecting a route for PTT.
+ifeq ($(CONFIG_RADIO2_TX),y)
+ifneq ($(CONFIG_MODE_PACK),y)
+$(error CONFIG_RADIO2_TX requires CONFIG_MODE_PACK=y)
+endif
+APP_SRC += core/mode/radio2_tx.c core/mode/radio2_tx_air.c core/mode/radio2_pcm_tx.c core/mode/radio2_m17_tx.c \
+	core/m17/m17.c core/m17/m17_tx_voice.c core/ysf/ysf.c core/mode/radio2_ysf_tx.c
+endif
+ifeq ($(CONFIG_MODE_PACK),y)
+APP_SRC += core/mode/mode_pack.c core/mode/mode_loader.c core/mode/mode_storage.c core/mode/mode_overlay.c \
+	core/mode/radio2_dstar.c core/dstar/dstar.c core/dstar/dstar_stream.c core/dstar/dstar_rx_voice.c \
+	core/mbe/mbe2400.c core/mbe/mbe2400_frame.c core/mbe/mbe2400_tab.c
+APP_SRC := $(filter-out core/cps/cps_lz4.c core/mbe/mbe2400%.c,$(APP_SRC)) core/cps/cps_lz4.c
+APP_SRC += core/mbe/mbe2400.c core/mbe/mbe2400_frame.c core/mbe/mbe2400_tab.c
+ifeq ($(CONFIG_DSTAR_D107),y)
+# Opt-in receiver only. Selection and scheduling remain caller-owned.
+APP_SRC += core/dstar/dstar_d107.c
+MCU_DEFS += -DCONFIG_DSTAR_D107=1
+endif
+else
+APP_SRC := $(filter-out boards/rt4d/mode_control.c,$(APP_SRC))
+endif
+# Single files of core/dmr, whose other files belong to other features
+ifeq ($(CONFIG_DMR_PRIVACY),y)
+APP_SRC += core/dmr/dmrPrivacy.c
+endif
+ifeq ($(CONFIG_DMR_AES),y)
+APP_SRC += core/dmr/dmrAes.c
+else
+APP_SRC := $(filter-out core/radio/radio_aes.c,$(APP_SRC))
+# P25/NXDN AES-256 voice uses the same FIPS-197 block cipher (dmrAes.c) through radio_aes_ofb.c even on a build
+# without DMR privacy, so link the AES core and its small privacy helpers (unused DMR sections are garbage-collected)
+ifneq ($(filter y,$(CONFIG_P25) $(CONFIG_NXDN)),)
+APP_SRC += core/dmr/dmrAes.c core/dmr/dmrPrivacy.c
+endif
+endif
+# DMR data (SMS, ARS, LRRP, CSBK signaling)
+ifeq ($(CONFIG_DMR_DATA_CORE),y)
+APP_SRC += core/dmr/dmrData.c core/dmr/dmrDataService.c core/dmr/dmrLrrp.c
+endif
+# DMR emergency (the alarm goes through the data service above)
+ifeq ($(CONFIG_DMR_EMERGENCY),y)
+APP_SRC += core/dmr/dmr_emergency.c
+endif
+# The single frequency repeater: the generic logic and its runner on the DMR modem (the hotspot's SFR mode is in
+# core/hotspot/hotspotSfr.c)
+ifeq ($(CONFIG_SFR),y)
+APP_SRC += core/dmr/sfr.c core/dmr/sfrRunner.c
+endif
+# The split duplex repeater: the continuous BS outbound and the RX half's slot labels (the hotspot's extension is in
+# core/hotspot/hotspotSplit.c, the CACH coding in core/dmr/fec)
+ifeq ($(CONFIG_HOTSPOT_SPLIT),y)
+APP_SRC += core/dmr/bsOutbound.c core/dmr/slotEpoch.c
+endif
+# The fault trace line a fault handler prints before the restart (core/crash is globbed with CRASH_LOG): only with its
+# own switch, with or without the crash log
+APP_SRC := $(filter-out core/crash/crash_trace.c,$(APP_SRC))
+ifeq ($(CONFIG_FAULT_TRACE),y)
+APP_SRC += core/crash/crash_trace.c
+endif
+# Zone sharing over DMR data: the record, the sender and the offers (its codeplug side is core/codeplug/zone_import.c)
+ifeq ($(CONFIG_ZONE_SHARE),y)
+APP_SRC += core/dmr/zoneShare.c core/dmr/zoneShareSvc.c
+endif
+# The air queue: the packets the IP gateway and zone sharing hand to the air, in order, one at a time
+ifneq ($(filter y,$(CONFIG_DMR_IP_GATEWAY) $(CONFIG_ZONE_SHARE)),)
+APP_SRC += core/dmr/dmrAirQueue.c
+endif
+# The IP gateway (the data service above carries its packets: CONFIG_DMR_DATA_CORE follows it)
+ifeq ($(CONFIG_DMR_IP_GATEWAY),y)
+APP_SRC += core/dmr/ipGateway.c
+endif
+# PPP on the serial host port (its host link glue is core/hostlink/hostlink_ppp.c)
+ifeq ($(CONFIG_NET_PPP),y)
+APP_SRC += core/net/ppp.c
+endif
+# The radio's own services on the USB network link (core/net): net.c starts and polls them all, net_services.c is the
+# UDP services' glue to the gateway; each service's file only with its switch
+NET_SRC-$(CONFIG_NET_TCP) += core/net/net.c core/net/tcp.c core/net/http.c core/net/kiss_tcp.c core/net/rigctld.c \
+	core/net/aprsis.c
+NET_SRC-$(CONFIG_NET_WEBCTL) += core/net/ws.c core/net/webctl.c core/net/radio_ctl.c
+NET_SRC-$(CONFIG_MDNS) += core/net/net.c core/net/net_services.c core/net/mdns.c
+NET_SRC-$(CONFIG_TFTP) += core/net/net.c core/net/net_services.c core/net/tftp.c core/net/tftp_codeplug.c
+NET_SRC-$(CONFIG_TFTP_IDDB) += core/net/tftp_iddb.c
+NET_SRC-$(CONFIG_NET_USRP) += core/net/net.c core/usbaudio/usrp_net.c core/usbaudio/usrp.c
+APP_SRC += $(sort $(NET_SRC-y))
+# The PCM stream shared between the radio's users, a host audio session (USRP) and APRS receive
+MUX_SRC-$(CONFIG_NET_USRP) += core/usbaudio/audio_mux.c core/usbaudio/pcm_slip.c
+MUX_SRC-$(if $(filter y,$(BOARD_APRS_TAP)),$(CONFIG_APRS_RX)) += core/usbaudio/audio_mux.c core/usbaudio/pcm_slip.c
+APP_SRC += $(sort $(MUX_SRC-y))
+# Their text formatting (key=value views, JSON, protocol lines) is the debug link's dl_fmt.c, built here without it.
+# The crash log's summary line uses it too
+ifneq ($(NET_SRC-y)$(filter y,$(CONFIG_CRASH_LOG)),)
+ifneq ($(CONFIG_DEBUGLINK),y)
+APP_SRC += core/debuglink/dl_fmt.c
+endif
+endif
+# Single core files a board takes without their whole directory (BOARD_CORE_FILES in its board.mk: the debug link's
+# text, log and crash view files for a second SoC's server, which runs without the debug link)
+APP_SRC += $(sort $(filter-out $(APP_SRC),$(BOARD_CORE_FILES)))	# after every other list: none twice
+# Also include CRC on second-receiver builds that override CORE_BASE_DIRS.
+APP_SRC += $(filter-out $(APP_SRC),core/app/crc32_ieee.c)
+
+INCLUDES := $(call TP_INCLUDES,-Ihal -Icore -Idrivers -Iboards/$(BOARD) $(addprefix -I,$(BOARD_INC)) -Iplatform/$(PLATFORM) -I$(BUILD)/gen $(PLATFORM_INC))
+
+# Firmware version: the commit, with -dirty when tracked files differ from it or untracked sources sit in the built
+# directories (both end up in the image). Only the files that use RFOUNDRY_GIT or RFOUNDRY_RELEASE get it, through
+# their own stamp, so a new commit or an edit rebuilds those few objects, not everything.
+GITVERSION := $(shell git rev-parse --short=8 HEAD 2>/dev/null || echo unknown)
+ifneq ($(GITVERSION),unknown)
+GITDIRTY := $(shell git update-index -q --refresh >/dev/null 2>&1; git diff-index --quiet --ignore-submodules=all HEAD -- \
+	2>/dev/null || echo -dirty)
+ifeq ($(GITDIRTY),)
+GITDIRTY := $(if $(shell git ls-files --others --exclude-standard -- $(APP_DIRS) config Makefile 2>/dev/null),-dirty)
+endif
+endif
+RFOUNDRY_VERSION := $(GITVERSION)$(GITDIRTY)
+# The same as the crash record's build number and dirty flag (core/crash/crash.c): the version's leading hex digits
+# (at most 8, then its end or "-") as a number, 0 when it isn't a commit. Worked out here, not in the image
+RFOUNDRY_GIT_HEAD := $(firstword $(subst -, ,$(RFOUNDRY_VERSION)))
+RFOUNDRY_GIT_ID := $(if $(shell printf '%s' '$(RFOUNDRY_GIT_HEAD)' | grep -Eqx '[0-9a-fA-F]{1,8}' && echo y),0x$(RFOUNDRY_GIT_HEAD)u,0u)
+RFOUNDRY_GIT_DIRTY := $(if $(findstring -dirty,$(RFOUNDRY_VERSION)),1,0)
+# The commit's time (committer date, Unix seconds): the debug link's git_time=, which the web editor compares with a
+# release's to offer an update to a build that isn't a release. A clean tree uses the commit's, so its builds stay
+# reproducible; a dirty one the build's, since its code is newer than the commit (the version objects then rebuild on
+# every make). Empty without git (a tree copied elsewhere: pass it as RFOUNDRY_GIT_TIME=), and then left out
+RFOUNDRY_GIT_TIME := $(if $(filter unknown,$(GITVERSION)),,$(if $(GITDIRTY),$(shell date +%s),$(shell git log -1 --format=%ct HEAD \
+	2>/dev/null)))
+# Its UTC date, YYYY-MM-DD, for the About page, and date and time, YYYYMMDDhhmmss, for the CPS radio info
+# (docs/spec/open-firmware-cps.md 4). Never __DATE__ or __TIME__ (-Werror=date-time): they'd make each build differ
+RFOUNDRY_GIT_DATES := $(if $(RFOUNDRY_GIT_TIME),$(shell python3 -c 'import sys, time; t = time.gmtime(int(sys.argv[1])); \
+	print(time.strftime("%Y-%m-%d %Y%m%d%H%M%S", t))' '$(RFOUNDRY_GIT_TIME)'))
+RFOUNDRY_GIT_DATE := $(word 1,$(RFOUNDRY_GIT_DATES))
+RFOUNDRY_GIT_STAMP := $(word 2,$(RFOUNDRY_GIT_DATES))
+# The release name the radio shows (splash, About, the debug link's release=): the newest release tag on this commit
+# (tools/release_version.py: vYY.M[.N][bN]), none for a dirty tree or an untagged commit. RELEASE= sets it
+# (tools/release_build.sh passes the tag) and RELEASE= alone leaves it out. RFOUNDRY_GIT stays the commit: the crash
+# record, the manifests and the CPS id read it
+ifeq ($(origin RELEASE),undefined)
+RELEASE_TAGS := $(if $(GITDIRTY),,$(shell git tag --points-at HEAD --list 'v[0-9]*' 2>/dev/null))
+RFOUNDRY_RELEASE := $(if $(RELEASE_TAGS),$(shell python3 tools/release_version.py pick $(RELEASE_TAGS)))
+else ifneq ($(RELEASE),)
+RFOUNDRY_RELEASE := $(shell python3 tools/release_version.py check '$(RELEASE)' && echo '$(RELEASE)')
+$(if $(RFOUNDRY_RELEASE),,$(error RELEASE=$(RELEASE) is not a release name: vYY.M, vYY.M.N, either with bN (docs/dev/release.md)))
+endif
+# Where the build came from (tools/build_source.py; docs/spec/support-info.md 1): official (our CI: the images the web
+# site installs), service, pr, local, fork or unknown, and the repository it names. About and the debug link show them.
+# BUILD_SOURCE= and BUILD_SOURCE_REPO= set them (the build service passes BUILD_SOURCE=service)
+# (a partial copy of the tree without the tool, as the registry checks make: unknown)
+RFOUNDRY_SOURCE_INFO := $(if $(wildcard tools/build_source.py),$(shell python3 tools/build_source.py \
+	$(if $(BUILD_SOURCE),--source '$(BUILD_SOURCE)') $(if $(BUILD_SOURCE_REPO),--repo '$(BUILD_SOURCE_REPO)')),unknown)
+RFOUNDRY_GIT_SOURCE := $(word 1,$(RFOUNDRY_SOURCE_INFO))
+RFOUNDRY_GIT_REPO := $(word 2,$(RFOUNDRY_SOURCE_INFO))
+$(if $(RFOUNDRY_GIT_SOURCE),,$(error tools/build_source.py failed (above)))
+# RFOUNDRY_BOARD_ID: the board's id (boards/<id>), for platform code that names things after the board (the HR_C7000 codec
+# host's profile ids, "<id>-<stock tag>"); core/ never uses it
+DEFS := $(MCU_DEFS) $(FEATURE_DEFS) -DRFOUNDRY_BOARD_ID=\"$(BOARD)\"
+ifeq ($(CONFIG_MODE_PACK),y)
+# The D-STAR working-set pack binds the in-tree MBE2400 decoder (core/mbe/mbe2400*).
+DEFS += -DCONFIG_MBE2400=1
+endif
+# BOARD_T_NAME (board.mk): board_t .name for boards that build one board_t between them (part_of), so each reports its
+# own name over the debug link; the registry reads it from board.mk (tools/boards.py). No spaces: the flags pass through
+# shell words (make stack-check)
+ifneq ($(BOARD_T_NAME),)
+$(if $(word 2,$(BOARD_T_NAME)),$(error BOARD_T_NAME '$(BOARD_T_NAME)' has a space: the build flags can't carry it))
+DEFS += -DBOARD_T_NAME=\"$(BOARD_T_NAME)\"
+endif
+
+OPT ?= -Os
+# Every function's frame size and calls, next to each object (or each LTO partition, next to the .elf), for the stack
+# check (make stack-check, tools/stack_check.py). Output files only: the image is the same with or without it
+STACK_INFO := -fcallgraph-info=su
+COMMON := $(CPUFLAGS) $(OPT) -g3 -ffunction-sections -fdata-sections -fno-common -MMD -MP $(STACK_INFO) $(TP_PREFIX_MAP)
+CFLAGS_APP := $(COMMON) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wshadow -Wdouble-promotion -Werror=date-time \
+	$(DEFS) $(INCLUDES)
+CFLAGS_3P := $(COMMON) -std=gnu11 -w $(DEFS) $(INCLUDES)
+# The C library flavor and linker extras come from the platform (platform.mk); these are the arm-none-eabi ones
+LDSPECS ?= --specs=nano.specs --specs=nosys.specs -Wl,--no-warn-rwx-segments
+# The image address (board.mk APP_BASE) reaches the linker scripts as __app_base, and the application's first byte, after
+# a first stage when there is one, as __app_start. A board's memory.ld INCLUDEs the platform's common.ld (-L)
+APP_START := $(APP_BASE)$(if $(BOOT_STAGE),+$(BOOT_SIZE))
+LDFLAGS := $(CPUFLAGS) -T$(LDSCRIPT) -Lplatform/$(PLATFORM) -Lplatform/cortexm -Wl,--defsym=__app_base=$(APP_BASE) \
+	-Wl,--defsym=__app_start=$(APP_START) -Wl,--gc-sections -Wl,-Map=$(TARGET).map -Wl,--print-memory-usage $(LDSPECS)
+# Link time optimization: LTO=1 compiles our sources to GCC's IR and optimizes them together at the link (inlining and
+# dead code across files: about 17 KB smaller on the STM32 radios, 20 KB with LTO_3P). A board's config.mk may default
+# it (some STM32 radios do: without it their images don't hold their features). LTO_3P=1 takes the
+# third-party code (HAL, CMSIS, FreeRTOS, TinyUSB) along: FreeRTOS marks what its port's inline assembly reaches portDONT_DISCARD, and the
+# vectors and SystemInit are referenced from the assembly start-up, which the linker sees. Files with file-scope
+# assembly are never in it (LTO_EXCLUDE). The optimization flags go to the link too, where the code is generated
+LTO ?= 0
+LTO_3P ?= 0
+LTO_EXCLUDE ?= platform/stm32f4/codec_call.c
+ifeq ($(LTO),1)
+CFLAGS_APP += -flto=auto
+LDFLAGS += $(OPT) -flto=auto $(STACK_INFO) $(BOARD_LTO_FLAGS)
+ifeq ($(LTO_3P),1)
+CFLAGS_3P += -flto=auto
+endif
+endif
+# Sections copied into the .bin (one contiguous image from the start of the application)
+BIN_SECTIONS ?= .isr_vector .text .rodata .ARM.extab .ARM .preinit_array .init_array .fini_array .data .ccmdata $(EXTRA_BIN_SECTIONS)
+
+APP_OBJ := $(APP_SRC:%.c=$(BUILD)/%.o) $(APP_ASM:%.S=$(BUILD)/%.o)
+TP_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(filter %.c,$(PLATFORM_3P_SRC))) $(patsubst %.s,$(BUILD)/%.o,$(filter %.s,$(PLATFORM_3P_SRC)))
+OBJ := $(APP_OBJ) $(TP_OBJ)
+# Optional prebuilt out-of-tree objects (e.g. the isolated LGPL lean Codec 2
+# decoder for RT4D_M17_LEAN=y). Never vendored or removed by flag-change clean.
+EXTRA_OBJS ?=
+# The text keys each source compiles in this configuration (tools/i18n.py --used): the language tables hold only those
+# keys' strings, so a switch that is off leaves its text out. i18n.c includes the tables, so it is not scanned
+# (tools/i18n.py keeps marks out of it). A build without a language has no tables to fill
+TR_USED := $(if $(strip $(foreach f,$(filter LANG_%,$(FEATURES)),$(call feature_on,$(f)))),\
+	$(patsubst %.c,$(BUILD)/%.tr,$(filter-out core/ui/i18n.c,$(APP_SRC))))
+
+# No built-in suffix rules (the .S -> .s rule deletes sources on case-insensitive file systems, gotchas 13.3)
+.SUFFIXES:
+.PHONY: all codec clean size stack-check test print-config print-cc print-unsupported print-not-written print-required print-maximal-skip print-maximal-vars
+all: $(REGISTRY_JSON) $(TARGET).bin $(if $(BOOT_STAGE),$(TARGET)_install.bin) codec
+
+# The codec: merged into $(TARGET)_codec.bin when the radio's stock firmware is in codecs/ (codecs/README.md)
+# A board with a first stage (BOOT_STAGE) merges the codec into the install image, so the merged file starts with the stage
+codec: $(TARGET).bin $(if $(BOOT_STAGE),$(TARGET)_install.bin)
+	@python3 tools/codec_auto.py --board $(BOARD) --image $(if $(BOOT_STAGE),$(TARGET)_install.bin,$(TARGET).bin) \
+		$(if $(BOOT_STAGE),-o $(TARGET)_codec.bin)
+
+# The switches this radio could have that the build left off (neither BOARD_UNSUPPORTED nor BOARD_NOT_WRITTEN): the
+# VERSION off= (either listener), so an installer updating the radio knows its exact build (features= names only some). A
+# change of either rebuilds build_info.o (the preset can change while the flags stay: a switch set to its default)
+RFOUNDRY_EMPTY :=
+RFOUNDRY_OFF := $(subst $(RFOUNDRY_EMPTY) ,$(strip ,),$(sort $(foreach f,$(filter-out $(BOARD_UNSUPPORTED) $(BOARD_NOT_WRITTEN),$(FEATURES)),\
+	$(if $(call feature_on,$(f)),,$(f)))))
+# The build's preset, VERSION preset=: the release variant (VARIANT, full without one), or custom when a
+# switch is set on the command line. The build service sets every switch, and passes RFOUNDRY_PRESET=<variant> when
+# they are a variant's (the start language aside), so an update keeps the radio on that variant
+RFOUNDRY_PRESET := $(if $(strip $(foreach v,$(filter CONFIG_%,$(.VARIABLES)),$(filter command line,$(origin $(v))))),custom,$(or $(VARIANT),full))
+$(if $(filter $(RFOUNDRY_PRESET),full custom $(basename $(notdir $(wildcard config/variants/*.mk)))),,\
+	$(error unknown RFOUNDRY_PRESET=$(RFOUNDRY_PRESET): full, custom or a variant))
+
+# Rebuild everything when the compile flags change (feature switches and build values), and the objects that carry
+# the version when it changes. Checked while the Makefile is read, before make looks at any object: the stale objects
+# are removed outright, because make's 1 s timestamps can't order a stamp written in the same second as an object
+# (and a file removed by a recipe would still be in make's cache)
+VERSION_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(shell grep -lE 'RFOUNDRY_(GIT|RELEASE)' $(APP_SRC) 2>/dev/null))
+# Their text-key scans (TR_USED) take the same extra defines: a mark under #ifdef RFOUNDRY_RELEASE counts
+VERSION_TR := $(filter $(VERSION_OBJ:.o=.tr),$(TR_USED))
+BUILD_INFO_TR := $(filter $(BUILD)/core/hostlink/build_info.tr,$(TR_USED))
+ifeq ($(filter clean test print-config print-cc print-unsupported print-not-written print-required print-maximal-skip print-maximal-vars \
+	print-vars,$(MAKECMDGOALS)),)
+$(shell mkdir -p $(BUILD); echo '$(CFLAGS_APP) $(CFLAGS_3P) $(LDFLAGS)' | cmp -s - $(BUILD)/flags || \
+	{ echo '$(CFLAGS_APP) $(CFLAGS_3P) $(LDFLAGS)' > $(BUILD)/flags; \
+	rm -f $(OBJ) $(TR_USED); })
+VERSION_STAMP := $(RFOUNDRY_VERSION) $(RFOUNDRY_RELEASE) $(RFOUNDRY_GIT_TIME) $(RFOUNDRY_GIT_SOURCE) $(RFOUNDRY_GIT_REPO)
+$(shell echo '$(VERSION_STAMP)' | cmp -s - $(BUILD)/version || { echo '$(VERSION_STAMP)' > $(BUILD)/version; \
+	rm -f $(VERSION_OBJ) $(VERSION_TR); })
+$(shell echo '$(RFOUNDRY_PRESET) $(RFOUNDRY_OFF)' | cmp -s - $(BUILD)/build_info || { echo '$(RFOUNDRY_PRESET) $(RFOUNDRY_OFF)' > $(BUILD)/build_info; \
+	rm -f $(BUILD)/core/hostlink/build_info.o $(BUILD_INFO_TR); })
+# The About page's authors and third-party list (tools/gen_about.py), and the objects that include it when it changed
+ABOUT_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(shell grep -l rfoundry_about.h $(APP_SRC) 2>/dev/null))
+# A feature built from third-party code adds its own list
+ABOUT_MORE :=
+ifeq ($(CONFIG_MBE),y)
+ABOUT_MORE += core/mbe/THIRD_PARTY
+endif
+$(shell python3 tools/gen_about.py AUTHORS platform/$(PLATFORM)/THIRD_PARTY $(BUILD)/gen/rfoundry_about.h $(ABOUT_MORE) | grep -q changed \
+	&& rm -f $(ABOUT_OBJ))
+# The text keys every file that includes i18n.h needs (tools/i18n.py, tr_keys.h, rewritten only when a key changed:
+# the dependency files rebuild those). A failure stops the build: the old keys would compile without a word. The
+# language tables come after the compile (below)
+ifneq ($(filter i18n-failed,$(shell python3 tools/i18n.py --keys $(BUILD)/gen || echo i18n-failed)),)
+$(error tools/i18n.py --keys failed (above))
+endif
+# The HTTP status server's static files (core/net/http_assets/*, tools/gen_http_assets.py): a table in the gen
+# directory, gzip compressed with CONFIG_NET_HTTP_GZIP; http.o is rebuilt when it changed
+ifeq ($(CONFIG_NET_HTTP),y)
+HTTP_ASSETS := $(sort $(wildcard core/net/http_assets/*))
+# With web control, its front panel page (core/net/webctl_assets) replaces the files of the same name, and the radio's
+# key map and drawing go with it (tools/gen_webctl_assets.py)
+ifeq ($(CONFIG_NET_WEBCTL),y)
+WEBCTL_ASSETS := $(sort $(wildcard core/net/webctl_assets/*)) $(shell python3 tools/gen_webctl_assets.py $(BOARD) $(BUILD)/gen/webctl)
+HTTP_ASSETS := $(filter-out $(addprefix core/net/http_assets/,$(notdir $(WEBCTL_ASSETS))),$(HTTP_ASSETS)) $(WEBCTL_ASSETS)
+endif
+$(shell python3 tools/gen_http_assets.py $(if $(filter y,$(CONFIG_NET_HTTP_GZIP)),--gzip) $(BUILD)/gen/http_assets_gen.h \
+	$(HTTP_ASSETS) | grep -q changed && rm -f $(BUILD)/core/net/http.o)
+endif
+endif
+$(APP_OBJ) $(TP_OBJ) $(TR_USED): $(BUILD)/flags
+$(BUILD)/core/hostlink/build_info.o $(BUILD_INFO_TR): CFLAGS_APP += -DRFOUNDRY_FEATURES_OFF=\"$(RFOUNDRY_OFF)\" -DRFOUNDRY_PRESET=\"$(RFOUNDRY_PRESET)\"
+$(VERSION_OBJ) $(VERSION_TR): $(BUILD)/version
+$(VERSION_OBJ) $(VERSION_TR): CFLAGS_APP += -DRFOUNDRY_GIT=\"$(RFOUNDRY_VERSION)\" -DRFOUNDRY_GIT_ID=$(RFOUNDRY_GIT_ID) -DRFOUNDRY_GIT_DIRTY=$(RFOUNDRY_GIT_DIRTY) \
+	-DRFOUNDRY_RELEASE=\"$(RFOUNDRY_RELEASE)\" -DRFOUNDRY_GIT_TIME=$(or $(RFOUNDRY_GIT_TIME),0)u \
+	-DRFOUNDRY_GIT_DATE=\"$(RFOUNDRY_GIT_DATE)\" -DRFOUNDRY_GIT_STAMP=\"$(RFOUNDRY_GIT_STAMP)\" \
+	-DRFOUNDRY_GIT_SOURCE=\"$(RFOUNDRY_GIT_SOURCE)\" \
+	-DRFOUNDRY_GIT_REPO=\"$(RFOUNDRY_GIT_REPO)\"
+ifeq ($(LTO),1)
+$(patsubst %.c,$(BUILD)/%.o,$(filter $(LTO_EXCLUDE),$(APP_SRC))): CFLAGS_APP += -fno-lto
+endif
+
+$(TARGET).elf: $(OBJ) $(EXTRA_OBJS) $(LDSCRIPT) $(wildcard platform/$(PLATFORM)/*.ld)
+	@rm -f $@.ltrans*.ci	# LTO's call graphs, one per partition: none left from a link with more partitions
+	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(EXTRA_OBJS) -lm
+$(TARGET).bin: $(TARGET).elf
+	$(OBJCOPY) -O binary $(addprefix -j ,$(BIN_SECTIONS)) $< $@
+	@echo "image $@: $$(wc -c < $@ | tr -d ' ') bytes, version $(RFOUNDRY_VERSION)$(if $(RFOUNDRY_RELEASE), ($(RFOUNDRY_RELEASE)))"
+
+# A first stage in front of the application (boot/), for a board that sets BOOT_STAGE
+ifneq ($(BOOT_STAGE),)
+include boot/boot.mk
+endif
+
+# Hot code builds $(OPT_HOT) where the rest is $(OPT): DSP and FEC kernels that run per sample or per burst, where
+# unrolling and scheduling pay for their flash. LTO keeps each function's level
+OPT_HOT ?= -O2
+HOT_SRC := core/dmr/fec/dmrFec.c core/dmr/fec/dmrSoftBptc.c core/air/air_softmodem_tx.c
+$(filter $(HOT_SRC:%.c=$(BUILD)/%.o),$(APP_OBJ)): CFLAGS_APP += $(OPT_HOT)
+
+$(filter %.o,$(APP_SRC:%.c=$(BUILD)/%.o)): $(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_APP) -c $< -o $@
+# The TR_<KEY> names a source holds once preprocessed with the build's flags, one a line: the marks its switches keep.
+# -g0 leaves the macro definitions out of the output (only what the code expands counts), and the lines from
+# tr_keys.h, which names every key, are skipped. Piped, not written to a file: the output is large. A failed
+# preprocess leaves no file
+$(TR_USED): $(BUILD)/%.tr: %.c
+	@mkdir -p $(dir $@)
+	@{ $(CC) $(CFLAGS_APP) -g0 -E -MF $(@:.tr=.tr.d) -MT $@ $< || echo '#failed'; } | \
+		awk '$$0 == "#failed" { exit 1 } /^# [0-9]+ "/ { gen = ($$3 ~ /tr_keys\.h"$$/); next } \
+		!gen { while (match($$0, /TR_[A-Za-z0-9_]+/)) { seen[substr($$0, RSTART, RLENGTH)] = 1; $$0 = substr($$0, RSTART + RLENGTH) } } \
+		END { for (k in seen) print k }' > $@.tmp && mv $@.tmp $@ || { rm -f $@.tmp; exit 1; }
+# The language tables (core/ui/lang/*.po) with the strings of the keys this build compiles. Written every time a source
+# changed, so i18n.o, which includes them, follows. A failure stops the build
+$(BUILD)/gen/lang_tables.h: $(TR_USED) $(wildcard core/ui/lang/*.po) tools/i18n.py
+	@python3 tools/i18n.py --gen $@ --used $(TR_USED) > /dev/null && touch $@
+$(BUILD)/core/ui/i18n.o: $(BUILD)/gen/lang_tables.h
+# A third-party source missing here comes from RFOUNDRY_THIRD_PARTY through vpath (platform/third_party.mk)
+$(BUILD)/third_party/%.o: third_party/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_3P) -c $< -o $@
+$(BUILD)/third_party/%.o: third_party/%.s
+	@mkdir -p $(dir $@)
+	$(CC) $(CPUFLAGS) -c $< -o $@
+# Platform assembly (start-up, RTOS port), preprocessed (.S)
+$(BUILD)/%.o: %.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CPUFLAGS) $(DEFS) $(INCLUDES) -MMD -MP -c $< -o $@
+
+size: $(TARGET).elf
+	$(SIZE) -A $< | grep -E '^\.(isr_vector|text|rodata|data|bss|ccmram)'
+
+test: $(REGISTRY_JSON)
+	$(MAKE) -C tests/host
+
+# Static worst-case stack depth of every task against its stack (docs/dev/stack-check.md). The platform gives the bytes
+# its RTOS port saves on a task stack (STACK_OVERHEAD) and, where interrupts have a stack of their own, its size and
+# how handlers are installed (STACK_IRQ); STACK_MARGIN bytes must stay free; a board still bringing up its
+# call graph may set STACK_CHECK_REPORT_ONLY=1 in its config.mk
+STACK_MARGIN ?= 128
+STACK_CHECK_REPORT_ONLY ?= 0
+stack-check: $(TARGET).elf
+	@python3 tools/stack_check.py --build $(BUILD) --label $(BOARD) --cc '$(CC)' --cflags '$(CFLAGS_APP)' \
+		--objdump $(CROSS)objdump --elf $(TARGET).elf \
+		--overhead $(STACK_OVERHEAD) --margin $(STACK_MARGIN) $(STACK_IRQ) $(if $(filter 1,$(STACK_CHECK_REPORT_ONLY)),--report-only) \
+		$(STACK_CHECK_ARGS)
+
+# For tools/ci.sh: the resolved feature switches (NAME=y|n, one per line) and the compiler this board uses
+print-config:
+	@$(foreach f,$(FEATURES),echo '$(f)=$(CONFIG_$(f))';)
+print-cc:
+	@echo '$(CC)'
+# Switches the radio's hardware can't do (boards/<board>/config.mk BOARD_UNSUPPORTED, one a line with its reason;
+# strip drops the spaces before each comment) and those its hardware can do but whose driver or glue isn't written
+# yet (BOARD_NOT_WRITTEN, the same form; docs/build-config.md): ci's maximal configuration leaves both off
+print-unsupported:
+	@echo '$(strip $(BOARD_UNSUPPORTED))'
+print-not-written:
+	@echo '$(strip $(BOARD_NOT_WRITTEN))'
+# Switches the board can't build without (boards/<board>/config.mk BOARD_REQUIRED): ci builds no "no-" configuration
+# for them
+print-required:
+	@echo '$(BOARD_REQUIRED)'
+# Switches the board supports but has no need of, which ci's maximal configuration also leaves off
+# (boards/<board>/config.mk MAXIMAL_SKIP)
+print-maximal-skip:
+	@echo '$(MAXIMAL_SKIP)'
+# Make variables ci's maximal configuration adds for this board (boards/<board>/config.mk MAXIMAL_VARS)
+print-maximal-vars:
+	@echo '$(MAXIMAL_VARS)'
+# NAME=value for each make variable in VARS, as this build resolves it (tools/boards.py reads board.mk through it, so
+# conditionals and config.mk count)
+print-build-options:
+	@:$(foreach o,$(BUILD_OPTIONS),$(info $(o)=$($(o)_VALUES)))
+print-vars:
+	@:$(foreach v,$(VARS),$(info $(v)=$($(v))))
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(OBJ:.o=.d) $(TR_USED:.tr=.tr.d)
+endif
